@@ -1,5 +1,7 @@
 name: Build PARSEH APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,9 +17,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/build_library.py && node tests/check.js
-      - working-directory: PARSEH
-        run: chmod +x gradlew && ./gradlew --no-daemon assembleDebug
+      - name: Fetch photos from Wikimedia Commons
+        working-directory: PARSEH
+        run: python3 tools/fetch_images.py
+      - name: Build APK
+        working-directory: PARSEH
+        env:
+          KS_B64: ${{ secrets.PARSEH_KEYSTORE_B64 }}
+          PARSEH_KEYSTORE_PASSWORD: ${{ secrets.PARSEH_KEYSTORE_PASSWORD }}
+          PARSEH_KEY_PASSWORD: ${{ secrets.PARSEH_KEYSTORE_PASSWORD }}
+          PARSEH_KEY_ALIAS: parseh
+        run: |
+          chmod +x gradlew
+          mkdir -p out
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/parseh.jks"
+            export PARSEH_KEYSTORE="$RUNNER_TEMP/parseh.jks"
+            ./gradlew --no-daemon assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk out/PARSEH.apk
+            echo "SIGNED=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Signing key not found in repository secrets: building a debug APK that cannot update earlier installs."
+            ./gradlew --no-daemon assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk out/PARSEH.apk
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: PARSEH-apk
-          path: PARSEH/app/build/outputs/apk/debug/*.apk
+          path: PARSEH/out/PARSEH.apk
+      - name: Publish on the Releases page
+        if: env.SIGNED == '1'
+        working-directory: PARSEH
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
+          gh release create "v$V" out/PARSEH.apk --repo "$GITHUB_REPOSITORY" --title "PARSEH $V" --notes "پارسه، نسخهٔ $V — فایل PARSEH.apk را دانلود و نصب کنید." \
+            || gh release upload "v$V" out/PARSEH.apk --clobber --repo "$GITHUB_REPOSITORY"
